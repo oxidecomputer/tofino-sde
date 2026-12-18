@@ -12,6 +12,7 @@ if [ "$(uname -s)" == SunOS ]; then
         boost
         cmake
         gcc12
+	protobuf@latest
         pyyaml-$PYVER
     )
     pfexec env PKG_SUCCESS_ON_NOP=1 pkg install "${pkglist[@]}"
