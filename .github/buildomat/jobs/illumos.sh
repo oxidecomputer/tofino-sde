@@ -2,7 +2,7 @@
 #:
 #: name = "build"
 #: variety = "basic"
-#: target = "helios"
+#: target = "helios-3.0"
 #: output_rules = [
 #:   "/out/*",
 #: ]
