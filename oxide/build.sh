@@ -3,28 +3,41 @@
 set -e
 set -x
 
-if [ "$(uname -s)" == SunOS ]; then
-    export ILLUMOS=1
-else
-    export ILLUMOS=0
-fi
-
 export PATH=${PATH}:~/.local/bin
+typeset -r BUCKET=https://oxide-tofino-build.s3.us-west-2.amazonaws.com
+typeset -i ILLUMOS=0
+
+[ "$(uname -s)" == SunOS ] && ILLUMOS=1
 
 function get_firmware() {
     FW_DIR=${SDE}/install/share/tofino_sds_fw/credo
     mkdir -p "$FW_DIR"
-    wget -P /tmp https://oxide-tofino-build.s3.us-west-2.amazonaws.com/serdes_fw.tar.gz
+    wget -P /tmp $BUCKET/serdes_fw.tar.gz
     (cd "$FW_DIR" ; tar xvfz /tmp/serdes_fw.tar.gz)
 }
 
-function patch_abseil() {
+function apply_patch() {
+    local dir=$1 patch
+    patch=$(cat)
     (
-        cd "$SDE"/install/include/absl/container/internal/
-	# if layout.h hasn't already been patched, do it now.
-        grep -q "std::free" layout.h || cat << EOF | patch -p1 layout.h
---- layout.h.orig	2025-02-20 21:52:10.936645134 +0000
-+++ layout.h	2025-02-20 21:55:01.170413186 +0000
+        cd "$dir"
+        if patch -p1 -F0 -R -s -f --dry-run <<< "$patch" > /dev/null; then
+            echo "$dir: patch already applied"
+        elif patch -p1 -F0 -N -s -f --dry-run <<< "$patch" > /dev/null; then
+            patch -p1 -F0 -N <<< "$patch"
+        else
+            echo "$dir: patch does not apply" >&2
+            exit 1
+        fi
+    )
+}
+
+# The abseil in $SDE/install used by the Linux build calls free() rather than
+# std::free() in layout.h.
+function patch_abseil() {
+    apply_patch "$SDE"/install/include/absl/container/internal << 'EOF'
+--- a/layout.h
++++ b/layout.h
 @@ -301,7 +301,7 @@
  #endif
    if (status == 0 && demangled != nullptr) {  // Demangling succeeded.
@@ -35,13 +48,47 @@ function patch_abseil() {
  #if defined(__GXX_RTTI) || defined(_CPPRTTI)
      absl::StrAppend(&out, "<", typeid(T).name(), ">");
 EOF
-    )
+}
+
+# The protobuf release that p4c fetches uses memcpy() without including
+# <cstring>. Fixed upstream in later protobuf releases.
+function patch_protobuf() {
+    apply_patch "$SDE"/build/_deps/protobuf-src << 'EOF'
+--- a/third_party/utf8_range/utf8_validity.cc
++++ b/third_party/utf8_range/utf8_validity.cc
+@@ -19,6 +19,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <cstring>
+ 
+ #include "absl/strings/ascii.h"
+ #include "absl/strings/string_view.h"
+EOF
+}
+
+# phv_kit.cpp uses boost::bind without including <boost/bind/bind.hpp>.
+function patch_p4c() {
+    apply_patch "$SDE"/pkgsrc/p4-compilers/p4c << 'EOF'
+--- a/backends/tofino/bf-p4c/phv/v2/phv_kit.cpp
++++ b/backends/tofino/bf-p4c/phv/v2/phv_kit.cpp
+@@ -18,6 +18,8 @@
+ 
+ #include "backends/tofino/bf-p4c/phv/v2/phv_kit.h"
+ 
++#include <boost/bind/bind.hpp>
++
+ #include "backends/tofino/bf-p4c/phv/slicing/phv_slicing_iterator.h"
+ 
+ namespace PHV {
+EOF
 }
 
 function prework() {
-    if [ $ILLUMOS -eq 1 ]; then
+    if ((ILLUMOS)); then
         echo Wrapping wrap_libport_mgr_hw
         (cd "$SDE"/oxide/wrap_libport_mgr_hw ; gmake clean; gmake install)
+        patch_p4c
     else
         patch_abseil
     fi
@@ -53,7 +100,7 @@ function prework() {
 }
 
 function configure_build {
-    if [ $ILLUMOS -eq 0 ]; then
+    if ((!ILLUMOS)); then
         # We only want to build the sidecar code on helios
         BSP=OFF
         LINKER_FLAGS=""
@@ -61,11 +108,12 @@ function configure_build {
         BOOST_STATIC_RUNTIME='OFF'
         CXX_FLAGS="-I${SDE}/oxide/rapidjson/include"
         C_FLAGS=""
-	    export LD_LIBRARY_PATH=${SDE}/install/lib
+        export LD_LIBRARY_PATH=${SDE}/install/lib
+        CMAKE_EXTRA_ARGS=
 
         # Use a known-working toolchain unless told otherwise.
         #
-        # Linux builds more code than Illumos and benefits from the
+        # Linux builds more code than illumos and benefits from the
         # more forgiving gcc-11.
         #
         # https://github.com/oxidecomputer/tofino-sde/issues/20
@@ -83,7 +131,8 @@ function configure_build {
         BOOST_STATIC_RUNTIME='ON'
         CXX_FLAGS="-D__EXTENSIONS__ -I${SDE}/oxide/rapidjson/include"
         C_FLAGS="-D__EXTENSIONS__ -D_POSIX_PTHREAD_SEMANTICS"
-        PATH=${PATH}:/usr/gnu/bin
+        PATH+=:/usr/gnu/bin:/opt/ooce/bin
+        CMAKE_EXTRA_ARGS="-DCMAKE_LIBRARY_ARCHITECTURE=amd64"
 
         if [ -z "$CC" ]; then
             export CC="gcc-12"
@@ -125,19 +174,19 @@ function configure_build {
         -DCMAKE_CXX_FLAGS="$CXX_FLAGS" \
         -DCMAKE_EXE_LINKER_FLAGS="$LINKER_FLAGS" \
         -DCMAKE_C_FLAGS="$C_FLAGS" \
-        -DLIBEV_EV_CHILD_ENABLE=0
+        -DLIBEV_EV_CHILD_ENABLE=0 \
+        $CMAKE_EXTRA_ARGS
 }
 
 function build {
     cd "$SDE"/build
     gmake -j "$JOBS" install
-    if [ $ILLUMOS -eq 1 ]; then
-	get_firmware
+    if ((ILLUMOS)); then
+        get_firmware
     else
-        (cd "$SDE"/oxide/remote_model ; make install)
+        cd "$SDE"/oxide/remote_model ; make install
     fi
 }
-
 
 function usage() {
     printf "%s [-h] [-j <jobs>]\n" "$0"
@@ -163,10 +212,12 @@ while getopts hj: opt; do
     fi
 done
 
-if [ $ILLUMOS -eq 1 ]; then
+if ((ILLUMOS)); then
     alias make=gmake
 fi
 
 prework
 configure_build
+patch_protobuf
 build
+
