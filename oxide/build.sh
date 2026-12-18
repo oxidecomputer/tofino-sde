@@ -84,11 +84,17 @@ function patch_p4c() {
 EOF
 }
 
+function patch_sources() {
+    if ((ILLUMOS)); then
+        patch_p4c
+    fi
+    patch_protobuf
+}
+
 function prework() {
     if ((ILLUMOS)); then
         echo Wrapping wrap_libport_mgr_hw
         (cd "$SDE"/oxide/wrap_libport_mgr_hw ; gmake clean; gmake install)
-        patch_p4c
     else
         patch_abseil
     fi
@@ -218,6 +224,6 @@ fi
 
 prework
 configure_build
-patch_protobuf
+patch_sources
 build
 
